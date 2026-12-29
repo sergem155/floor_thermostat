@@ -1,155 +1,123 @@
 <?php
-function read_file($fname, $default){
-	$x = $default;
-	if($myfile = fopen($fname, "r")){
-		$x = fread($myfile,10000);
-		fclose($myfile);
-	}
-	return trim($x);
-}
+// Heating periods, stored in this user's crontab. Each period is two
+// consecutive lines with the same days: one sets the temperature at its start,
+// the next one lowers it at its end. Lines that don't look like that are never
+// shown, and never changed either.
 
-function write_file($fname, $x){
-	$myfile = fopen($fname, "w") or die("Unable to open file!");
-	fwrite($myfile, $x);
-	fclose($myfile);
-}
+const SETTEMP = '/var/www/thermostat/scripts/settemp.sh';
 
-// loads crontab, tries to match on/off lines, throws away the rest
-function load_schedules(){
-	$schedules = array();
-	exec('crontab -l',$output);
-	//$output=read_file("/run/lock/crontab-init.txt",''); // test file instead of loading live crontab
-	//$output=explode("\n", $output);
-	foreach($output as $line){
-		$line=trim($line);
-		if(!strpos($line,'#')){
-			#echo $line;
-			if(preg_match('/^(\*|[\d,]+)\s(\*|[\d,]+)\s(\*|[\d,]+)\s(\*|[\d,]+)\s(\*|[\d,]+)\s\/var\/www\/thermostat\/scripts\/settemp.sh\s(\d+)$/m',$line,$matches)){
-				#var_dump($matches);
-				$schedule = array();
-				$schedule['minute']=$matches[1];
-				$schedule['hour']=$matches[2];
-				$schedule['time']=sprintf("%02d:%02d",$matches[2],$matches[1]);
-				$schedule['temp']=$matches[6];
-				if(!strpos($matches[5],',')){
-					$schedule['days_of_week']=array(0,1,2,3,4,5,6);
-					$schedule['days_key']=$matches[5];
-				}else{
-					$schedule['days_of_week']=explode(',',$matches[5]);
-					asort($schedule['days_of_week'],SORT_NUMERIC);
-					$schedule['days_key']=implode(',',$schedule['days_of_week']);
-					if($schedule['days_key']=='0,1,2,3,4,5,6'){
-						$schedule['days_key']='*';
-					}
-				}
-				#var_dump($schedule);			
-				if(!array_key_exists($schedule['days_key'],$schedules)){
-					$schedules[$schedule['days_key']]=array();
-				}
-				$schedules[$schedule['days_key']][$schedule['time']]=$schedule;
-			}
-		}
-	}
-	ksort($schedules);
-	foreach(array_keys($schedules) as $key)
-		ksort($schedules[$key]);
-	// pair the schedules
-	$paired_schedules=array();
-	foreach($schedules as $days){
-		$last = false;
-		foreach(array_keys($days) as $time){
-			if($last==false){
-				$last=$days[$time];
-			}else{
-				if($last['time']<$days[$time]['time'] && $last['temp']>$days[$time]['temp']){
-					array_push($paired_schedules,
-						array('minute1'=>intval($last['minute']),
-						'hour1'=>intval($last['hour']),
-						'temp1'=>intval($last['temp']),
-						'minute2'=>intval($days[$time]['minute']),
-						'hour2'=>intval($days[$time]['hour']),
-						'temp2'=>intval($days[$time]['temp']),
-						'days'=>array_values($last['days_of_week']),
-						'scheduleId'=>$days[$time]['days_key'].'-'.$last['time'].'-'.$days[$time]['time']
-						));
-				}else{
-					$last=$days[$time];
-				}			
-			}
-		}
-	}
-	return $paired_schedules;
-}
-
-if ($_SERVER['REQUEST_METHOD']=='GET'){
-	$item = FALSE;
-	if(isset($_REQUEST['item']) && !empty($_REQUEST['item']) && $_REQUEST['item']!='list'){
-		$item = $_REQUEST['item'];
-	}
-	$paired_schedules=load_schedules();
+function fail($code, $message){
+	http_response_code($code);
 	header('Content-Type: application/json');
-	if($item){ // getting specific item
-		$schedule_item = array();
-		foreach($paired_schedules as $struct) {
-			if ($item == $struct['scheduleId']) {
-				$schedule_item = $struct;
-				break;
-			}
-		}
-		echo json_encode($schedule_item);
-	}else{ // getting list of things
-		echo json_encode($paired_schedules);
-	}
-}elseif($_SERVER['REQUEST_METHOD']=='POST'){ // saving complete crontab
-	// load crontab
-	$paired_schedules=load_schedules();
-	$data = json_decode(file_get_contents('php://input'), true);
-	// delete entry if replacing
-	foreach($paired_schedules as $key => $struct) {
-		if ($data['scheduleId'] == $struct['scheduleId']) {
-			unset($paired_schedules[$key]);
-		}
-	}
-	// insert entry
-	array_push($paired_schedules,$data);
-	// render complete crontab
-	$crontab = "";
-	foreach($paired_schedules as $struct) {
-		extract($struct);
-		$crontab .= "$minute1 $hour1 * * ".implode(',',$days)." /var/www/thermostat/scripts/settemp.sh $temp1\n"
-			."$minute2 $hour2 * * ".implode(',',$days)." /var/www/thermostat/scripts/settemp.sh $temp2\n";
-	}
-	// install updated crontab
-	write_file("/run/lock/crontab.txt",$crontab);
-	exec('crontab /run/lock/crontab.txt');
-	unlink("/run/lock/crontab.txt");
-}elseif($_SERVER['REQUEST_METHOD']=='DELETE'){ // delete item, save complete crontab
-	$item = FALSE;
-	if(isset($_REQUEST['item']) && !empty($_REQUEST['item']) && $_REQUEST['item']!='list'){
-		$item = $_REQUEST['item'];
-	}
-	if(!$item) die;
-	// load crontab
-	$paired_schedules=load_schedules();
-	// delete entry if replacing
-	foreach($paired_schedules as $key => $struct) {
-		if ($item == $struct['scheduleId']) {
-			unset($paired_schedules[$key]);
-		}
-	}
-	// render complete crontab
-	$crontab = "";
-	foreach($paired_schedules as $struct) {
-		extract($struct);
-		$crontab .= "$minute1 $hour1 * * ".implode(',',$days)." /var/www/thermostat/scripts/settemp.sh $temp1\n"
-			."$minute2 $hour2 * * ".implode(',',$days)." /var/www/thermostat/scripts/settemp.sh $temp2\n";
-	}
-	// install updated crontab
-	write_file("/run/lock/crontab.txt",$crontab);
-	exec('crontab /run/lock/crontab.txt');
-	unlink("/run/lock/crontab.txt");
-}else{
-	// do nothing
+	echo json_encode(['error'=>$message]);
+	exit;
 }
 
-?>
+function read_crontab(){
+	exec('crontab -l 2>/dev/null',$lines); // no crontab yet = no lines
+	return $lines;
+}
+
+function write_crontab($lines){
+	$pipe = popen('crontab -','w');
+	fwrite($pipe, $lines ? implode("\n",$lines)."\n" : '');
+	if(pclose($pipe) !== 0) fail(500,'crontab was not accepted');
+}
+
+// one "minute hour * * days settemp.sh temp" line, or null
+function parse_line($line){
+	if(!preg_match('~^\s*(\d+)\s+(\d+)\s+\*\s+\*\s+(\*|[0-6](?:,[0-6])*)\s+'.preg_quote(SETTEMP,'~').'\s+(\d+)\s*$~',$line,$m))
+		return null;
+	$days = $m[3]=='*' ? range(0,6) : array_unique(array_map('intval',explode(',',$m[3])));
+	sort($days);
+	return ['minute'=>intval($m[1]),'hour'=>intval($m[2]),'days'=>$days,'temp'=>intval($m[4])];
+}
+
+// periods, each with the index of its first crontab line in 'line'
+function find_periods($lines){
+	$periods = array();
+	for($i=0; $i+1<count($lines); $i++){
+		$on = parse_line($lines[$i]);
+		$off = parse_line($lines[$i+1]);
+		if(!$on || !$off || $on['days']!=$off['days'] || $on['temp']<=$off['temp']
+			|| $on['hour']*60+$on['minute'] >= $off['hour']*60+$off['minute']) continue;
+		$days_key = count($on['days'])==7 ? '*' : implode(',',$on['days']);
+		$periods[] = [
+			'minute1'=>$on['minute'],
+			'hour1'=>$on['hour'],
+			'temp1'=>$on['temp'],
+			'minute2'=>$off['minute'],
+			'hour2'=>$off['hour'],
+			'temp2'=>$off['temp'],
+			'days'=>array_map('strval',$on['days']), // the UI compares strings
+			'scheduleId'=>sprintf('%s-%02d:%02d-%02d:%02d',$days_key,
+				$on['hour'],$on['minute'],$off['hour'],$off['minute']),
+			'line'=>$i
+		];
+		$i++; // the second line is taken
+	}
+	return $periods;
+}
+
+// removes the period with this id, returns whether there was one
+function remove_period(&$lines, $id){
+	foreach(find_periods($lines) as $p){
+		if($p['scheduleId']===$id){
+			array_splice($lines,$p['line'],2);
+			return true;
+		}
+	}
+	return false;
+}
+
+function int_field($data, $key, $min, $max){
+	$v = isset($data[$key]) ? filter_var($data[$key],FILTER_VALIDATE_INT) : false;
+	if($v===false || $v<$min || $v>$max) fail(400,"bad $key");
+	return $v;
+}
+
+$item = isset($_GET['item']) ? $_GET['item'] : '';
+if($item=='list') $item = '';
+
+if($_SERVER['REQUEST_METHOD']=='GET'){
+	$periods = find_periods(read_crontab());
+	usort($periods,function($a,$b){ // by days, then by time
+		return strcmp($a['scheduleId'],$b['scheduleId']);
+	});
+	foreach($periods as &$p) unset($p['line']);
+	unset($p);
+	if($item){ // getting specific item
+		$found = array_filter($periods,function($p) use($item){ return $p['scheduleId']===$item; });
+		$periods = $found ? reset($found) : array();
+	}
+	header('Content-Type: application/json');
+	echo json_encode($periods);
+}elseif($_SERVER['REQUEST_METHOD']=='POST'){ // add, or replace the one with the same scheduleId
+	$data = json_decode(file_get_contents('php://input'),true);
+	if(!is_array($data)) fail(400,'bad request');
+	$minute1 = int_field($data,'minute1',0,59);
+	$hour1 = int_field($data,'hour1',0,23);
+	$temp1 = int_field($data,'temp1',41,90);
+	$minute2 = int_field($data,'minute2',0,59);
+	$hour2 = int_field($data,'hour2',0,23);
+	$temp2 = int_field($data,'temp2',41,90);
+	$days = array();
+	foreach(isset($data['days']) && is_array($data['days']) ? $data['days'] : array() as $day)
+		$days[] = int_field(['day'=>$day],'day',0,6);
+	$days = array_unique($days);
+	sort($days);
+	if(!$days) fail(400,'no days');
+	if($hour1*60+$minute1 >= $hour2*60+$minute2) fail(400,'must end later than it starts');
+	if($temp1 <= $temp2) fail(400,'must be warmer than the temperature after it');
+
+	$lines = read_crontab();
+	if(isset($data['scheduleId'])) remove_period($lines,$data['scheduleId']);
+	$when = '* * '.implode(',',$days).' '.SETTEMP;
+	$lines[] = "$minute1 $hour1 $when $temp1";
+	$lines[] = "$minute2 $hour2 $when $temp2";
+	write_crontab($lines);
+}elseif($_SERVER['REQUEST_METHOD']=='DELETE'){
+	if(!$item) fail(400,'no item');
+	$lines = read_crontab();
+	if(remove_period($lines,$item)) write_crontab($lines);
+}
